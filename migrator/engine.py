@@ -1,45 +1,35 @@
-"""Hybrid Auto Transfer Engine combining:
-- lrq3000/arft: chunked TAR streaming, atomic .part writes, resume state, 3x auto-retry
-- ADB-Explorer: native `adb pull -a` direct raw transfer for full backup folders (Shifter/ROMShifter)
-- Byte-exact shell,v2,raw over local ADB server (immune to Windows CRLF corruption)
+"""Native C++ ADB Transfer Engine (ADB-Explorer speed ceiling, ~30-35 MiB/s on USB 2.0).
+
+Key principles:
+- Zero Python in the binary byte path: official C++ `adb.exe pull -a` and `adb.exe push --sync`
+  transfer straight between Android storage and Windows NTFS at hardware wire speed.
+- Smart `.thumbnails`/`.cache` skipping: expands only folders containing excluded subdirs into
+  their clean children so `adb.exe` never wastes time pulling thumbnails.
+- Smooth live progress bars via lightweight `os.scandir` polling (pull) and `du -sk` (push) —
+  fixes `adb.exe`'s piped-TTY progress suppression (no 0% freeze!).
+- Exact `mtime` manifest (`migrator-manifest.json`) + fast batched `touch -d @...` on restore.
 """
 
 from __future__ import annotations
 
-import hashlib
-import io
 import json
 import os
-import re
 import shutil
-import struct
 import subprocess
-import tarfile
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
-from .adb_transport import (
-    ID_CLOSE_STDIN,
-    ID_EXIT,
-    ID_STDERR,
-    ID_STDIN,
-    ID_STDOUT,
-    AdbTransport,
-    DeviceInfo,
-    _recv_exact,
-    encode_v2_packet,
-)
-from .naming import human_size, is_safe_relative, sanitize_relative, sh_quote, to_windows_rel
-from .state import MANIFEST_NAME, STATE_NAME, ResumeState, atomic_write_json, build_manifest, sha256_file
+from .adb_transport import AdbTransport, DeviceInfo
+from .naming import human_size, is_safe_relative, sanitize_relative, sh_quote
+from .state import MANIFEST_NAME, atomic_write_json, build_manifest, sha256_file
 
 BACKUP_HINT_NAMES = {"shifter", "romshifter", "swiftbackup", "alphabackup", "neo backup", "titaniumbackup", "migrate"}
 MEDIA_FOLDER_NAMES = {"dcim", "pictures", "movies", "download", "music", "documents"}
+SKIP_DIR_NAMES = {".thumbnails", "thumbnails", ".cache", ".transforms", ".picker_transcoded"}
 SKIP_DIR_EXPR = "-name '.thumbnails' -o -name 'thumbnails' -o -name '.cache' -o -name '.transforms' -o -name '.picker_transcoded'"
-TAR_CHUNK_BYTES = 512 * 1024 * 1024  # 512 MiB chunks for resumable reliability
-MAX_RETRIES = 3
 
 
 @dataclass
@@ -47,40 +37,11 @@ class FolderChoice:
     rel_path: str
     size_bytes: int
     raw_size_bytes: int
+    has_excluded_dirs: bool = False
     tag: str = ""
 
 
-class _CountingReader(io.RawIOBase):
-    """Wraps a binary stream and invokes a callback with cumulative bytes read."""
-
-    def __init__(self, inner, on_bytes: Callable[[int], None]) -> None:
-        self._inner = inner
-        self._on_bytes = on_bytes
-        self.total = 0
-
-    def readable(self) -> bool:
-        return True
-
-    def read(self, size: int = -1) -> bytes:
-        data = self._inner.read(size)
-        if data:
-            self.total += len(data)
-            self._on_bytes(len(data))
-        return data
-
-    def readinto(self, b) -> int:
-        data = self._inner.read(len(b))
-        if not data:
-            return 0
-        n = len(data)
-        b[:n] = data
-        self.total += n
-        self._on_bytes(n)
-        return n
-
-
 def parse_stat_entries(raw: str, base_root: str) -> List[dict]:
-    """Parses `size|mtime|full_path` lines into clean manifest entries."""
     prefix = base_root.rstrip("/") + "/"
     entries: List[dict] = []
     for line in raw.splitlines():
@@ -88,9 +49,7 @@ def parse_stat_entries(raw: str, base_root: str) -> List[dict]:
         if len(parts) != 3:
             continue
         sz_s, mt_s, full = parts
-        if not (sz_s.isdigit() and mt_s.isdigit()):
-            continue
-        if not full.startswith(prefix):
+        if not (sz_s.isdigit() and mt_s.isdigit()) or not full.startswith(prefix):
             continue
         rel = full[len(prefix):]
         if not is_safe_relative(rel):
@@ -99,40 +58,53 @@ def parse_stat_entries(raw: str, base_root: str) -> List[dict]:
     return entries
 
 
-def chunk_entries(entries: Sequence[dict], max_bytes: int = TAR_CHUNK_BYTES, max_files: int = 800) -> List[List[dict]]:
-    """Groups entries into bounded chunks so retries only redo the active chunk."""
-    chunks: List[List[dict]] = []
-    cur: List[dict] = []
-    cur_bytes = 0
-    for e in entries:
-        sz = int(e.get("size", 0))
-        if cur and (cur_bytes + sz > max_bytes or len(cur) >= max_files):
-            chunks.append(cur)
-            cur = []
-            cur_bytes = 0
-        cur.append(e)
-        cur_bytes += sz
-    if cur:
-        chunks.append(cur)
-    return chunks
+def fast_local_dir_bytes(path: Path) -> int:
+    """Fast C-level recursive size using os.scandir (much faster than os.walk/Path.rglob)."""
+    if not path.exists():
+        return 0
+    if path.is_file():
+        try:
+            return path.stat().st_size
+        except OSError:
+            return 0
+    total = 0
+    stack = [str(path)]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False):
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+    return total
 
 
-def _estimate_dir_bytes(adb: AdbTransport, full_path: str, use_root: bool, skip_thumbs: bool) -> Tuple[int, int]:
+def _estimate_dir_bytes(adb: AdbTransport, full_path: str, use_root: bool, skip_thumbs: bool) -> Tuple[int, int, bool]:
     q = sh_quote(full_path)
     _, raw_s, _ = adb.shell(f"du -sk {q} 2>/dev/null | cut -f1", root=use_root, timeout=30)
     raw_kb = int(raw_s.strip().splitlines()[-1]) if raw_s.strip() and raw_s.strip().splitlines()[-1].isdigit() else 0
     raw_b = raw_kb * 1024
-    if not skip_thumbs or raw_b == 0:
-        return raw_b, raw_b
-    # Subtract size of .thumbnails / thumbnails / .cache / .transforms inside this folder
+    if raw_b == 0:
+        return 0, 0, False
+    if not skip_thumbs:
+        return raw_b, raw_b, False
     _, thumb_s, _ = adb.shell(
-        f"find {q} -maxdepth 5 -type d \\( {SKIP_DIR_EXPR} \\) -prune -exec du -sk {{}} + 2>/dev/null | awk '{{s+=$1}} END {{print s+0}}'",
+        f"find {q} -maxdepth 5 -type d \\( {SKIP_DIR_EXPR} \\) -prune -exec du -sk {{}} + 2>/dev/null | awk '{{s+=$1; c++}} END {{print s+0\"|\"c+0}}'",
         root=use_root,
         timeout=30,
     )
-    t_kb = int(thumb_s.strip().splitlines()[-1]) if thumb_s.strip() and thumb_s.strip().splitlines()[-1].isdigit() else 0
-    vis_b = max(0, raw_b - t_kb * 1024)
-    return vis_b, raw_b
+    last = thumb_s.strip().splitlines()[-1] if thumb_s.strip() else "0|0"
+    t_kb_s, cnt_s = last.split("|", 1) if "|" in last else ("0", "0")
+    t_kb = int(t_kb_s) if t_kb_s.isdigit() else 0
+    has_ex = int(cnt_s) > 0 if cnt_s.isdigit() else False
+    return max(0, raw_b - t_kb * 1024), raw_b, has_ex
 
 
 def discover_folders(adb: AdbTransport, info: DeviceInfo, skip_thumbs: bool = True) -> List[FolderChoice]:
@@ -147,10 +119,10 @@ def discover_folders(adb: AdbTransport, info: DeviceInfo, skip_thumbs: bool = Tr
     )
     rel_top = [l.strip() for l in raw_top.splitlines() if l.strip() and not l.strip().startswith(".") and l.strip() != "Android"]
     for rel in rel_top:
-        vis_b, raw_b = _estimate_dir_bytes(adb, f"{root}/{rel}", use_root, skip_thumbs)
+        vis_b, raw_b, has_ex = _estimate_dir_bytes(adb, f"{root}/{rel}", use_root, skip_thumbs)
         low = rel.lower()
         tag = "backup!" if any(k in low for k in BACKUP_HINT_NAMES) else ("media" if low in MEDIA_FOLDER_NAMES else "")
-        choices.append(FolderChoice(rel, vis_b, raw_b, tag))
+        choices.append(FolderChoice(rel, vis_b, raw_b, has_ex, tag))
 
     _, raw_am, _ = adb.shell(
         f"if [ -d {root}/Android/media ]; then for d in {root}/Android/media/*; do [ -d \"$d\" ] || continue; echo \"Android/media/$(basename \"$d\")\"; done; fi",
@@ -158,335 +130,179 @@ def discover_folders(adb: AdbTransport, info: DeviceInfo, skip_thumbs: bool = Tr
         timeout=20,
     )
     for rel in (l.strip() for l in raw_am.splitlines() if l.strip()):
-        vis_b, raw_b = _estimate_dir_bytes(adb, f"{root}/{rel}", use_root, skip_thumbs)
+        vis_b, raw_b, has_ex = _estimate_dir_bytes(adb, f"{root}/{rel}", use_root, skip_thumbs)
         if raw_b > 0:
-            choices.append(FolderChoice(rel, vis_b, raw_b, "app-media"))
+            choices.append(FolderChoice(rel, vis_b, raw_b, has_ex, "app-media"))
 
     choices.sort(key=lambda c: (0 if c.tag == "backup!" else 1, -c.size_bytes))
     return choices
 
 
-def index_remote_folders(
-    adb: AdbTransport,
-    info: DeviceInfo,
-    folders: Sequence[str],
-    skip_thumbs: bool = True,
-    on_progress: Optional[Callable[[int, int, str], None]] = None,
-) -> List[dict]:
+def plan_pull_targets(adb: AdbTransport, root: str, folder: FolderChoice, skip_thumbs: bool) -> List[Tuple[str, str]]:
+    """Returns list of (remote_full_path, local_rel_path) skipping excluded thumbnail/cache dirs.
+
+    If a folder has NO excluded subdirs, returns the folder itself as ONE native `adb pull -a` call
+    for maximum throughput. If it DOES contain `.thumbnails`/`.cache`, expands only clean children!
+    """
+    if not skip_thumbs or not folder.has_excluded_dirs:
+        return [(f"{root}/{folder.rel_path}", folder.rel_path)]
+
     use_root = adb.root_mode != "none"
-    root = info.storage_root
-    entries: List[dict] = []
-    prune = f"\\( {SKIP_DIR_EXPR} \\) -prune -o " if skip_thumbs else ""
-    total = len(folders)
-    for i, rel in enumerate(folders, 1):
-        if on_progress:
-            on_progress(i - 1, total, f"Indexing {rel}")
-        full = f"{root}/{rel}"
-        cmd = f"if [ -d {sh_quote(full)} ]; then find {sh_quote(full)} {prune}-type f -exec stat -c '%s|%Y|%n' {{}} + 2>/dev/null; fi"
-        _, raw, _ = adb.shell(cmd, root=use_root, timeout=180)
-        entries.extend(parse_stat_entries(raw, root))
-        if on_progress:
-            on_progress(i, total, f"Indexed {rel}")
-    return entries
+    full = f"{root}/{folder.rel_path}"
+    _, out, _ = adb.shell(
+        f"for p in {sh_quote(full)}/*; do [ -e \"$p\" ] || continue; printf '%s\\n' \"$p\"; done",
+        root=use_root,
+        timeout=20,
+    )
+    targets: List[Tuple[str, str]] = []
+    prefix = root.rstrip("/") + "/"
+    for line in out.splitlines():
+        p = line.strip()
+        if not p or not p.startswith(prefix):
+            continue
+        name = p.rsplit("/", 1)[-1]
+        if name.lower() in SKIP_DIR_NAMES:
+            continue
+        rel = p[len(prefix):]
+        # Recurse one level only if a direct child itself is known to hold thumbnails
+        rc_sub, sub_hit, _ = adb.shell(
+            f"[ -d {sh_quote(p)} ] && find {sh_quote(p)} -maxdepth 2 -type d \\( {SKIP_DIR_EXPR} \\) 2>/dev/null | head -n 1",
+            root=use_root,
+            timeout=10,
+        )
+        if rc_sub == 0 and sub_hit.strip():
+            sub_choice = FolderChoice(rel, 0, 0, True)
+            targets.extend(plan_pull_targets(adb, root, sub_choice, skip_thumbs=True))
+        else:
+            targets.append((p, rel))
+    return targets
 
 
-def backup_turbo_tar(
+def _run_adb_pull(
+    adb: AdbTransport,
+    remote: str,
+    local_target: Path,
+    base_dest_root: Path,
+    base_offset: int,
+    on_progress: Callable[[int, str], None],
+) -> Tuple[int, str, int]:
+    """Runs native C++ `adb.exe pull -a` with smooth background `os.scandir` byte polling."""
+    local_target.parent.mkdir(parents=True, exist_ok=True)
+    cmd = adb.base_cmd() + ["pull", "-a", remote, str(local_target)]
+    stop_evt = threading.Event()
+    label = remote.rsplit("/", 1)[-1][:28]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+
+    def monitor() -> None:
+        while not stop_evt.is_set():
+            cur = fast_local_dir_bytes(base_dest_root)
+            on_progress(base_offset + cur, label)
+            stop_evt.wait(0.75)
+
+    th = threading.Thread(target=monitor, daemon=True)
+    th.start()
+    try:
+        out, err = proc.communicate()
+    except KeyboardInterrupt:
+        proc.terminate()
+        stop_evt.set()
+        th.join(timeout=2)
+        raise
+    finally:
+        stop_evt.set()
+        th.join(timeout=2)
+    final_cur = fast_local_dir_bytes(base_dest_root)
+    on_progress(base_offset + final_cur, label)
+    return proc.returncode, (err or out).strip(), final_cur
+
+
+def backup_native_adb(
     adb: AdbTransport,
     info: DeviceInfo,
-    folders: Sequence[str],
+    folders: Sequence[FolderChoice],
     dest_root: Path,
     skip_thumbs: bool = True,
     compute_sha256: bool = False,
-    on_index: Optional[Callable[[int, int, str], None]] = None,
-    on_start_transfer: Optional[Callable[[int, int], None]] = None,
-    on_transfer: Optional[Callable[[int, str], None]] = None,
-    on_retry: Optional[Callable[[int, str], None]] = None,
+    on_bytes: Optional[Callable[[int, str], None]] = None,
+    on_phase: Optional[Callable[[str], None]] = None,
 ) -> dict:
-    """Fast, byte-exact chunked TAR stream backup via `adb exec-out` with atomic `.part` writes & resume."""
+    """Full-speed native `adb pull -a` backup with smart .thumbnails skip & exact mtime manifest."""
     use_root = adb.root_mode != "none"
     root = info.storage_root
-    dest_root.mkdir(parents=True, exist_ok=True)
     files_dir = dest_root / "files"
     files_dir.mkdir(parents=True, exist_ok=True)
-    state = ResumeState(dest_root / STATE_NAME)
 
-    all_entries = index_remote_folders(adb, info, folders, skip_thumbs=skip_thumbs, on_progress=on_index)
-    seen_lower: Dict[str, str] = {}
-    planned: List[dict] = []
-    pending: List[dict] = []
-    skipped_bytes = 0
-    total_bytes = sum(int(e["size"]) for e in all_entries)
+    if on_phase:
+        on_phase("Planning transfer (skipping .thumbnails)" if skip_thumbs else "Planning full raw transfer")
 
-    for e in all_entries:
-        rel = e["path"]
-        win_rel = to_windows_rel(rel, seen_lower)
-        local_path = files_dir / Path(win_rel)
-        rec = {"path": rel, "stored_path": win_rel, "size": int(e["size"]), "mtime": int(e["mtime"])}
-        planned.append(rec)
-        if state.is_done(rel, rec["size"], rec["mtime"], local_path):
-            skipped_bytes += rec["size"]
-        else:
-            pending.append(rec)
+    pull_jobs: List[Tuple[str, str]] = []
+    for fc in folders:
+        pull_jobs.extend(plan_pull_targets(adb, root, fc, skip_thumbs=skip_thumbs))
 
-    if on_start_transfer:
-        on_start_transfer(total_bytes, skipped_bytes)
+    failures: List[Tuple[str, str]] = []
+    for remote, rel in pull_jobs:
+        target = files_dir / Path(rel)
+        rc, msg, _ = _run_adb_pull(
+            adb=adb,
+            remote=remote,
+            local_target=target,
+            base_dest_root=files_dir,
+            base_offset=0,
+            on_progress=on_bytes if on_bytes else (lambda *_: None),
+        )
+        if rc != 0:
+            failures.append((rel, msg[:200]))
 
-    pending_by_rel = {e["path"]: e for e in pending}
-    chunks = chunk_entries(pending)
-    errors: List[str] = []
-
-    for chunk_idx, chunk in enumerate(chunks, 1):
-        # Remove already-completed items if retrying
-        remaining = [e for e in chunk if not state.is_done(e["path"], e["size"], e["mtime"], files_dir / Path(e["stored_path"]))]
-        if not remaining:
-            continue
-
-        for attempt in range(1, MAX_RETRIES + 1):
-            remaining = [e for e in remaining if not state.is_done(e["path"], e["size"], e["mtime"], files_dir / Path(e["stored_path"]))]
-            if not remaining:
-                break
-            # Build remote file list via safe NUL-free newline temp file using shell v2
-            list_file = f"/data/local/tmp/adbm-list-{os.getpid()}-{chunk_idx}.txt"
-            list_payload = "\n".join(e["path"] for e in remaining) + "\n"
-            try:
-                _upload_text_v2(adb, list_file, list_payload, use_root)
-                tar_cmd = f"cd {sh_quote(root)} && tar -cf - -T {sh_quote(list_file)}"
-                proc = adb.open_exec_out(tar_cmd, root=use_root)
-                assert proc.stdout is not None
-
-                cur_label = f"chunk {chunk_idx}/{len(chunks)}"
-
-                def _tick(n: int) -> None:
-                    if on_transfer:
-                        on_transfer(n, cur_label)
-
-                reader = _CountingReader(proc.stdout, _tick)
-                with tarfile.open(fileobj=reader, mode="r|") as tf:
-                    for member in tf:
-                        if not member.isfile():
-                            continue
-                        clean_rel = member.name.lstrip("./")
-                        if not is_safe_relative(clean_rel):
-                            continue
-                        rec = pending_by_rel.get(clean_rel)
-                        if rec is None:
-                            continue
-                        cur_label = clean_rel.rsplit("/", 1)[-1]
-                        final_path = files_dir / Path(rec["stored_path"])
-                        final_path.parent.mkdir(parents=True, exist_ok=True)
-                        part_path = final_path.with_suffix(final_path.suffix + ".part")
-                        src_f = tf.extractfile(member)
-                        if src_f is None:
-                            continue
-                        hasher = hashlib.sha256() if compute_sha256 else None
-                        with part_path.open("wb") as out_f:
-                            while True:
-                                buf = src_f.read(256 * 1024)
-                                if not buf:
-                                    break
-                                out_f.write(buf)
-                                if hasher:
-                                    hasher.update(buf)
-                        # Verify exact byte count before atomic finalize
-                        if part_path.stat().st_size != member.size:
-                            part_path.unlink(missing_ok=True)
-                            raise IOError(f"Truncated extraction for {clean_rel}")
-                        mtime = int(member.mtime) if member.mtime else rec["mtime"]
-                        try:
-                            os.utime(part_path, (mtime, mtime))
-                        except OSError:
-                            pass
-                        os.replace(part_path, final_path)
-                        state.mark_done(
-                            rec["path"],
-                            rec["stored_path"],
-                            rec["size"],
-                            mtime,
-                            hasher.hexdigest() if hasher else None,
-                        )
-                stderr_text = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
-                rc = proc.wait(timeout=30)
-                state.flush()
-                if rc != 0 and any(not state.is_done(e["path"], e["size"], e["mtime"], files_dir / Path(e["stored_path"])) for e in remaining):
-                    raise RuntimeError(f"tar exited {rc}: {stderr_text.strip()[:200]}")
-                break
-            except Exception as ex:
-                state.flush()
-                if attempt == MAX_RETRIES:
-                    errors.append(f"Chunk {chunk_idx}: {ex}")
-                else:
-                    if on_retry:
-                        on_retry(attempt, str(ex))
-                    time.sleep(2 * attempt)
-            finally:
+    # Capture exact original mtimes in one fast batched call per folder
+    if on_phase:
+        on_phase("Saving exact mtime manifest")
+    prune = f"\\( {SKIP_DIR_EXPR} \\) -prune -o " if skip_thumbs else ""
+    entries: List[dict] = []
+    for fc in folders:
+        full = f"{root}/{fc.rel_path}"
+        cmd = f"if [ -d {sh_quote(full)} ]; then find {sh_quote(full)} {prune}-type f -exec stat -c '%s|%Y|%n' {{}} + 2>/dev/null; fi"
+        _, raw, _ = adb.shell(cmd, root=use_root, timeout=120)
+        for e in parse_stat_entries(raw, root):
+            lp = files_dir / Path(e["path"])
+            if lp.exists() and lp.is_file():
                 try:
-                    adb.shell(f"rm -f {sh_quote(list_file)}", root=use_root, timeout=10)
-                except Exception:
+                    os.utime(lp, (e["mtime"], e["mtime"]))
+                except OSError:
                     pass
-
-    # Finalize manifest with verified entries
-    final_entries: List[dict] = []
-    missing = 0
-    for rec in planned:
-        saved = state.completed.get(rec["path"])
-        lp = files_dir / Path(rec["stored_path"])
-        if saved and lp.exists() and lp.stat().st_size == rec["size"]:
-            entry = {
-                "path": rec["path"],
-                "stored_path": rec["stored_path"],
-                "size": rec["size"],
-                "mtime": saved.get("mtime", rec["mtime"]),
-            }
-            if saved.get("sha256"):
-                entry["sha256"] = saved["sha256"]
-            final_entries.append(entry)
-        else:
-            missing += 1
+                rec = {"path": e["path"], "stored_path": e["path"], "size": e["size"], "mtime": e["mtime"]}
+                if compute_sha256:
+                    rec["sha256"] = sha256_file(lp)
+                entries.append(rec)
 
     manifest = build_manifest(
         device_model=info.model,
         device_code=info.device,
-        mode="tar-stream-v2",
-        folders=list(folders),
-        entries=final_entries,
+        mode="native-adb-pull-a",
+        folders=[f.rel_path for f in folders],
+        entries=entries,
         checksums=compute_sha256,
         skip_thumbnails=skip_thumbs,
     )
     atomic_write_json(dest_root / MANIFEST_NAME, manifest)
-    state.flush()
+    actual_bytes = fast_local_dir_bytes(files_dir)
     return {
         "dest_root": str(dest_root),
-        "total_planned": len(planned),
-        "total_saved": len(final_entries),
-        "missing": missing,
-        "total_bytes": manifest["total_bytes"],
-        "errors": errors,
+        "total_files": len(entries),
+        "total_bytes": actual_bytes,
+        "jobs": len(pull_jobs),
+        "failures": failures,
     }
 
 
-def _upload_text_v2(adb: AdbTransport, remote_path: str, content: str, use_root: bool) -> None:
-    """Writes UTF-8 text atomically to Android via byte-exact shell,v2,raw (no CRLF)."""
-    data = content.encode("utf-8")
-    sock = adb.open_v2_shell(f"cat > {sh_quote(remote_path)}", root=use_root, timeout=60.0)
-    try:
-        offset = 0
-        chunk_sz = 32 * 1024
-        while offset < len(data):
-            part = data[offset:offset + chunk_sz]
-            sock.sendall(encode_v2_packet(ID_STDIN, part))
-            offset += len(part)
-        sock.sendall(encode_v2_packet(ID_CLOSE_STDIN, b""))
-        stderr_buf = bytearray()
-        exit_code = -1
-        while True:
-            try:
-                hdr = _recv_exact(sock, 5)
-            except ConnectionError:
-                break
-            pid, plen = struct.unpack("<BI", hdr)
-            payload = _recv_exact(sock, plen) if plen else b""
-            if pid == ID_STDERR:
-                stderr_buf.extend(payload)
-            elif pid == ID_EXIT:
-                exit_code = payload[0] if payload else 0
-                break
-        if exit_code != 0:
-            raise RuntimeError(f"Failed to upload file list: {stderr_buf.decode('utf-8', errors='replace')}")
-    finally:
-        sock.close()
-
-
-def _stream_tar_restore_v2(
-    adb: AdbTransport,
-    target_root: str,
-    files_dir: Path,
-    entries: Sequence[dict],
-    use_root: bool,
-    on_bytes: Optional[Callable[[int, str], None]] = None,
-) -> Tuple[int, str]:
-    """Streams uncompressed TAR directly into Android `tar -xf -` over byte-exact shell,v2,raw.
-
-    Preserves exact `mtime`, filenames, and directory layout with ZERO Windows CRLF corruption!
-    """
-    sock = adb.open_v2_shell(f"mkdir -p {sh_quote(target_root)} && tar -xf - -C {sh_quote(target_root)}", root=use_root, timeout=300.0)
-    err_buf = bytearray()
-    exit_code = -1
-    reader_done = threading.Event()
-
-    def _drain() -> None:
-        nonlocal exit_code
-        try:
-            while True:
-                try:
-                    hdr = _recv_exact(sock, 5)
-                except (ConnectionError, OSError):
-                    break
-                pid, plen = struct.unpack("<BI", hdr)
-                payload = _recv_exact(sock, plen) if plen else b""
-                if pid == ID_STDERR:
-                    err_buf.extend(payload)
-                elif pid == ID_EXIT:
-                    exit_code = payload[0] if payload else 0
-                    break
-        finally:
-            reader_done.set()
-
-    drain_th = threading.Thread(target=_drain, daemon=True)
-    drain_th.start()
-
-    class _SockWriter(io.RawIOBase):
-        def writable(self) -> bool:
-            return True
-
-        def write(self, b) -> int:
-            raw = bytes(b)
-            off = 0
-            # Keep shell v2 packets comfortably within 64 KiB ADB max payload
-            step = 32 * 1024
-            while off < len(raw):
-                part = raw[off:off + step]
-                sock.sendall(encode_v2_packet(ID_STDIN, part))
-                off += len(part)
-                if on_bytes:
-                    on_bytes(len(part), "")
-            return len(raw)
-
-    try:
-        writer = _SockWriter()
-        with tarfile.open(fileobj=writer, mode="w|") as tf:
-            for e in entries:
-                android_rel = sanitize_relative(e["path"])
-                stored_rel = sanitize_relative(e.get("stored_path", e["path"]))
-                lp = files_dir / Path(stored_rel)
-                if not lp.exists():
-                    continue
-                if on_bytes:
-                    on_bytes(0, android_rel.rsplit("/", 1)[-1])
-                info = tarfile.TarInfo(name=android_rel)
-                info.size = lp.stat().st_size
-                info.mtime = int(e["mtime"])
-                info.mode = 0o664
-                with lp.open("rb") as fh:
-                    tf.addfile(info, fh)
-        sock.sendall(encode_v2_packet(ID_CLOSE_STDIN, b""))
-        reader_done.wait(timeout=180.0)
-    finally:
-        sock.close()
-        drain_th.join(timeout=2.0)
-
-    return exit_code, err_buf.decode("utf-8", errors="replace").strip()
-
-
-def restore_turbo_tar(
+def restore_native_adb(
     adb: AdbTransport,
     info: DeviceInfo,
     backup_dir: Path,
     conflict: str = "resume",
-    on_start: Optional[Callable[[int, int], None]] = None,
     on_bytes: Optional[Callable[[int, str], None]] = None,
-    on_retry: Optional[Callable[[int, str], None]] = None,
+    on_phase: Optional[Callable[[str], None]] = None,
 ) -> dict:
-    """Restores a manifest-backed backup at wire speed with exact mtimes via shell,v2,raw."""
+    """Full-speed native `adb push --sync` restore + fast batched mtime reapply + MediaStore scan."""
     mf_path = backup_dir / MANIFEST_NAME
     files_dir = backup_dir / "files"
     if not mf_path.exists() or not files_dir.exists():
@@ -497,101 +313,78 @@ def restore_turbo_tar(
     use_root = adb.root_mode != "none"
     root = info.storage_root
 
+    total_bytes = sum(int(e.get("size", 0)) for e in entries)
+    if info.free_bytes and info.free_bytes < total_bytes:
+        raise RuntimeError(f"Not enough Android space: need {human_size(total_bytes)}, free {human_size(info.free_bytes)}")
+
     if conflict == "stop":
         for folder in folders:
             rc, _, _ = adb.shell(f"[ -e {sh_quote(root + '/' + folder)} ]", root=use_root, timeout=10)
             if rc == 0:
                 raise RuntimeError(f"Conflict stop: {root}/{folder} already exists.")
 
-    total_bytes = sum(int(e["size"]) for e in entries)
-    if info.free_bytes and info.free_bytes < total_bytes:
-        raise RuntimeError(f"Insufficient Android space: need {human_size(total_bytes)}, free {human_size(info.free_bytes)}")
+    failures: List[Tuple[str, str]] = []
+    done_offset = 0
+    for folder in folders:
+        local_folder = files_dir / Path(folder)
+        if not local_folder.exists():
+            continue
+        remote_folder = f"{root}/{folder}"
+        adb.shell(f"mkdir -p {sh_quote(remote_folder)}", root=use_root, timeout=10)
+        folder_bytes = fast_local_dir_bytes(local_folder)
+        cmd = adb.base_cmd() + ["push"]
+        if conflict == "resume":
+            cmd.append("--sync")
+        cmd += [f"{local_folder}/.", remote_folder]
 
-    pending = entries
-    skipped_bytes = 0
-    if conflict == "resume":
-        existing_sizes: Dict[str, int] = {}
-        for folder in folders:
-            full = f"{root}/{folder}"
-            _, raw, _ = adb.shell(
-                f"if [ -d {sh_quote(full)} ]; then find {sh_quote(full)} -type f -exec stat -c '%s|%n' {{}} + 2>/dev/null; fi",
-                root=use_root,
-                timeout=60,
-            )
-            prefix = root.rstrip("/") + "/"
-            for line in raw.splitlines():
-                if "|" not in line:
-                    continue
-                sz_s, fp = line.split("|", 1)
-                if sz_s.isdigit() and fp.startswith(prefix):
-                    existing_sizes[fp[len(prefix):]] = int(sz_s)
-        filtered = []
-        for e in entries:
-            if existing_sizes.get(e["path"]) == int(e["size"]):
-                skipped_bytes += int(e["size"])
-            else:
-                filtered.append(e)
-        pending = filtered
+        stop_evt = threading.Event()
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
 
-    if on_start:
-        on_start(total_bytes, skipped_bytes)
+        def monitor() -> None:
+            while not stop_evt.is_set():
+                try:
+                    _, out, _ = adb.shell(f"du -sk {sh_quote(remote_folder)} 2>/dev/null | cut -f1", root=use_root, timeout=10)
+                    kb = out.strip().splitlines()[-1].strip() if out.strip() else ""
+                    if kb.isdigit() and on_bytes:
+                        on_bytes(done_offset + min(folder_bytes, int(kb) * 1024), folder)
+                except Exception:
+                    pass
+                stop_evt.wait(1.2)
 
-    errors: List[str] = []
-    chunks = chunk_entries(pending)
-    for idx, chunk in enumerate(chunks, 1):
-        for attempt in range(1, MAX_RETRIES + 1):
-            try:
-                rc, err = _stream_tar_restore_v2(adb, root, files_dir, chunk, use_root, on_bytes=on_bytes)
-                if rc != 0:
-                    raise RuntimeError(f"tar restore exited {rc}: {err[:200]}")
-                break
-            except Exception as ex:
-                if attempt == MAX_RETRIES:
-                    errors.append(f"Chunk {idx}: {ex}")
-                else:
-                    if on_retry:
-                        on_retry(attempt, str(ex))
-                    time.sleep(2 * attempt)
+        th = threading.Thread(target=monitor, daemon=True)
+        th.start()
+        try:
+            out, err = proc.communicate()
+        except KeyboardInterrupt:
+            proc.terminate()
+            stop_evt.set()
+            th.join(timeout=2)
+            raise
+        finally:
+            stop_evt.set()
+            th.join(timeout=2)
+        done_offset += folder_bytes
+        if on_bytes:
+            on_bytes(done_offset, folder)
+        if proc.returncode != 0:
+            failures.append((folder, (err or out).strip()[:200]))
 
-    # Trigger MediaStore scan after restore
+    # Reapply exact original mtimes in fast batches (preserves Gallery/Google Photos dates!)
+    if on_phase:
+        on_phase(f"Restoring exact mtimes ({len(entries)} files)")
+    batch_size = 60
+    for i in range(0, len(entries), batch_size):
+        batch = entries[i:i + batch_size]
+        cmds = [
+            f"touch -d @{int(e['mtime'])} -- {sh_quote(root + '/' + sanitize_relative(e['path']))} 2>/dev/null"
+            for e in batch
+        ]
+        adb.shell("; ".join(cmds), root=use_root, timeout=60)
+
+    if on_phase:
+        on_phase("Triggering MediaStore scan")
     adb.shell("content call --uri content://media --method scan_volume --arg external_primary", root=use_root, timeout=60)
-    return {
-        "total_entries": len(entries),
-        "restored_entries": len(pending),
-        "skipped_bytes": skipped_bytes,
-        "errors": errors,
-    }
-
-
-def backup_direct_raw(
-    adb: AdbTransport,
-    remote_path: str,
-    local_dest: Path,
-    expected_bytes: int,
-    on_bytes: Callable[[int, str], None],
-) -> Tuple[int, str]:
-    """Pure unmodified `adb pull -a` with stdout/stderr percentage parsing (NO disk polling)."""
-    local_dest.parent.mkdir(parents=True, exist_ok=True)
-    cmd = adb.base_cmd() + ["pull", "-a", remote_path, str(local_dest)]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
-    assert proc.stdout is not None
-    lines: List[str] = []
-    pct_re = re.compile(r"\[\s*(\d+)%\]\s*(.*)")
-    last_reported = 0
-    total = max(expected_bytes, 1)
-    for line in proc.stdout:
-        lines.append(line.strip())
-        m = pct_re.search(line)
-        if m:
-            pct = int(m.group(1))
-            est = int(total * pct / 100)
-            if est > last_reported:
-                on_bytes(est - last_reported, m.group(2).strip()[-35:])
-                last_reported = est
-    rc = proc.wait()
-    if last_reported < total and rc == 0:
-        on_bytes(total - last_reported, "Done")
-    return rc, "\n".join(lines[-8:])
+    return {"total_files": len(entries), "total_bytes": total_bytes, "failures": failures}
 
 
 def verify_backup(

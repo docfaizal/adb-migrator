@@ -4,6 +4,8 @@ Zero-overhead, blazing-fast **native C++ ADB Backup & Restore TUI** — matches 
 
 ## Quick Start
 
+See **[USAGE.md](USAGE.md)** for the full hotkey cheat sheet and step-by-step pre-flash / post-flash workflow.
+
 ```powershell
 python -m pip install -r requirements.txt   # if rich is not installed yet
 winget install --id junegunn.fzf --exact    # optional, enables fuzzy search

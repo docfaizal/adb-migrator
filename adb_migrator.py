@@ -166,9 +166,16 @@ def spacebar_picker(adb: AdbTransport, info: DeviceInfo, initial_skip_thumbs: bo
         thumb_note = "[ok]SKIP ON[/ok]" if skip_thumbs else "[warn]INCLUDED[/warn]"
         console.print(
             Panel(
-                f"[brand]Select Folders to Back Up[/brand]\n"
-                f"[muted]↑/↓ move  ·  [key]SPACE[/key] toggle  ·  [key]A[/key] all/none  ·  [key]T[/key] toggle .thumbnails  ·  [key]ENTER[/key] next  ·  [key]Q/ESC[/key] cancel[/muted]\n"
-                f"Selected: [ok]{len(selected)}/{len(choices)}[/ok] folder(s)  ·  Transfer: [ok]{human_size(total_sel)}[/ok]  ·  .thumbnails/.cache: {thumb_note}",
+                f"[brand]SELECT FOLDERS TO BACK UP[/brand]\n\n"
+                f"  [bold black on bright_cyan] ↑/↓ [/bold black on bright_cyan] Move   "
+                f"[bold black on bright_cyan] SPACE [/bold black on bright_cyan] Select/Unselect   "
+                f"[bold black on bright_cyan] A [/bold black on bright_cyan] All/None   "
+                f"[bold black on yellow] T [/bold black on yellow] [bold]Toggle .thumbnails ({thumb_note})[/bold]\n"
+                f"  [bold black on bright_green] ENTER [/bold black on bright_green] Next (Confirm)   "
+                f"[bold white on grey35] Q / ESC [/bold white on grey35] Cancel\n\n"
+                f"Selected: [ok]{len(selected)}/{len(choices)}[/ok] folder(s)  ·  "
+                f"Transfer: [ok]{human_size(total_sel)}[/ok]  ·  "
+                f".thumbnails/.cache: {thumb_note}",
                 border_style="bright_cyan",
                 box=box.ROUNDED,
             )
@@ -300,9 +307,12 @@ def do_backup(adb: AdbTransport, info: DeviceInfo) -> None:
     base_dir = Path("D:/Android") if Path("D:/").exists() else (Path.home() / "Documents" / "ADB-Backups")
     est_bytes = sum(c.size_bytes for c in picked)
     pc_free = shutil.disk_usage(base_dir if base_dir.exists() else base_dir.parent).free
-    dest_root = base_dir  # Save directly as D:\Android\Telegram, D:\Android\Music, etc.!
+    dated_mode = False
+    stamp = dt.datetime.now().strftime("%Y-%m-%d_%H-%M")
+    dated_label = picked[0].rel_path.replace("/", "_") if len(picked) == 1 else f"{len(picked)}-folders"
 
     while True:
+        dest_root = (base_dir / f"{dated_label}_{stamp}") if dated_mode else base_dir
         clear_screen()
         render_banner(info)
         existing = [c.rel_path for c in picked if (dest_root / Path(c.rel_path)).exists()]
@@ -311,13 +321,20 @@ def do_backup(adb: AdbTransport, info: DeviceInfo) -> None:
             + ("  [warn](exists — will merge/update)[/warn]" if c.rel_path in existing else "")
             for c in picked
         )
+        dated_badge = "[ok]ON[/ok]" if dated_mode else "[muted]OFF (direct name)[/muted]"
+        thumb_badge = "[ok]SKIP[/ok]" if skip_thumbs else "[warn]INCLUDE[/warn]"
         console.print(
             Panel(
-                f"[bold]Engine:[/bold] Pure native `adb pull -a` (direct folder names, zero overhead)\n"
+                f"[bold]Engine:[/bold] Pure native `adb pull -a` (full USB wire speed, zero overhead)\n"
                 f"[bold]Save under:[/bold] [brand]{dest_root}[/brand]\n"
-                f"[bold]Size:[/bold] [ok]{human_size(est_bytes)}[/ok]   PC free: {human_size(pc_free)}   .thumbnails: {'[ok]SKIP[/ok]' if skip_thumbs else '[warn]INCLUDE[/warn]'}\n\n"
+                f"[bold]Size:[/bold] [ok]{human_size(est_bytes)}[/ok]   PC free: {human_size(pc_free)}   "
+                f"[bold].thumbnails:[/bold] {thumb_badge}   [bold]Dated folder:[/bold] {dated_badge}\n\n"
                 f"{lines}\n\n"
-                f"[muted][Enter / Y] Start   ·   [F] Fuzzy-pick dest (fzf)   ·   [D] Use dated subfolder   ·   [E] Type path   ·   [B] Cancel[/muted]",
+                f"  [bold black on bright_green] ENTER / Y [/bold black on bright_green] Start Backup   "
+                f"[bold black on bright_cyan] F [/bold black on bright_cyan] Fuzzy-pick dest (fzf)   "
+                f"[bold black on yellow] D [/bold black on yellow] [bold]Toggle Dated Subfolder[/bold]\n"
+                f"  [bold black on bright_white] E [/bold black on bright_white] Type path manually   "
+                f"[bold white on grey35] B [/bold white on grey35] Cancel",
                 title="[warn]Ready to Back Up[/warn]",
                 border_style="yellow",
                 box=box.ROUNDED,
@@ -325,9 +342,7 @@ def do_backup(adb: AdbTransport, info: DeviceInfo) -> None:
         )
         ans = input("Action [Y]: ").strip().lower() or "y"
         if ans == "d":
-            stamp = dt.datetime.now().strftime("%Y-%m-%d_%H-%M")
-            label = picked[0].rel_path.replace("/", "_") if len(picked) == 1 else f"{len(picked)}-folders"
-            dest_root = base_dir / f"{label}_{stamp}"
+            dated_mode = not dated_mode
             continue
         if ans == "f":
             if not find_fzf():
@@ -337,7 +352,6 @@ def do_backup(adb: AdbTransport, info: DeviceInfo) -> None:
             chosen = fzf_pick_local_dir(prompt="Save backup under > ")
             if chosen:
                 base_dir = chosen
-                dest_root = base_dir
                 pc_free = shutil.disk_usage(base_dir).free
             continue
         if ans == "e":
@@ -345,7 +359,6 @@ def do_backup(adb: AdbTransport, info: DeviceInfo) -> None:
             if raw:
                 base_dir = Path(raw)
                 base_dir.mkdir(parents=True, exist_ok=True)
-                dest_root = base_dir
                 pc_free = shutil.disk_usage(base_dir).free
             continue
         if ans in ("b", "n", "q"):

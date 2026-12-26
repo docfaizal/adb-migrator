@@ -84,7 +84,7 @@ def make_transfer_progress() -> Progress:
         TextColumn("[bold]{task.description}[/bold]"),
         BarColumn(bar_width=30, style="grey35", complete_style="bright_cyan", finished_style="bright_green"),
         TaskProgressColumn(),
-        DownloadColumn(),
+        DownloadColumn(binary_units=True),
         TransferSpeedColumn(),
         TimeElapsedColumn(),
         TimeRemainingColumn(),
@@ -321,6 +321,10 @@ def do_backup(adb: AdbTransport, info: DeviceInfo) -> None:
         )
         ans = input("Action [Y]: ").strip().lower() or "y"
         if ans == "f":
+            if not find_fzf():
+                console.print("[warn]fzf not found. Install with: winget install --id junegunn.fzf --exact[/warn]")
+                pause_return()
+                continue
             chosen = fzf_pick_local_dir(prompt="Save backup under > ")
             if chosen:
                 base_dir = chosen
@@ -353,10 +357,10 @@ def do_backup(adb: AdbTransport, info: DeviceInfo) -> None:
             folders=picked,
             dest_root=dest_root,
             skip_thumbs=skip_thumbs,
-            on_bytes=lambda cur, lbl: prog.update(tid, completed=min(max(est_bytes, 1), cur), item=lbl),
+            on_bytes=lambda cur, lbl: prog.update(tid, completed=min(max(est_bytes, 1), cur), item=lbl[:20]),
             on_phase=lambda msg: prog.update(tid, description=msg),
         )
-        prog.update(tid, completed=max(est_bytes, 1), item="Done")
+        prog.update(tid, description="Done", completed=max(est_bytes, 1), item="")
 
     elapsed = time.monotonic() - t0
     speed = (res["total_bytes"] / (1024 * 1024)) / max(elapsed, 0.1)
@@ -414,10 +418,10 @@ def do_restore(adb: AdbTransport, info: DeviceInfo) -> None:
             selected=selected,
             conflict=conflict,
             fix_owner=True,
-            on_bytes=lambda cur, lbl: prog.update(tid, completed=min(max(tot_bytes, 1), cur), item=lbl[:24]),
+            on_bytes=lambda cur, lbl: prog.update(tid, completed=min(max(tot_bytes, 1), cur), item=lbl[:20]),
             on_phase=lambda msg: prog.update(tid, description=msg),
         )
-        prog.update(tid, completed=max(tot_bytes, 1), item="Done")
+        prog.update(tid, description="Done", completed=max(tot_bytes, 1), item="")
 
     elapsed = time.monotonic() - t0
     speed = (res["total_bytes"] / (1024 * 1024)) / max(elapsed, 0.1)

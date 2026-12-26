@@ -208,7 +208,10 @@ def backup_native(
         jobs.extend(plan_pull_targets(adb, root, fc, skip_thumbs=skip_thumbs))
 
     failures: List[Tuple[str, str]] = []
-    for remote, rel in jobs:
+    for idx, (remote, rel) in enumerate(jobs, 1):
+        if on_phase:
+            short = rel.rsplit("/", 1)[-1][:22]
+            on_phase(f"Pulling ({idx}/{len(jobs)}) {short}")
         local_target = dest_root / Path(rel)
         local_target.parent.mkdir(parents=True, exist_ok=True)
         cmd = adb.base_cmd() + ["pull", "-a", remote, str(local_target)]
@@ -315,7 +318,9 @@ def restore_native(
     failures: List[Tuple[str, str]] = []
     done_offset = 0
 
-    for rel, local_path, _, folder_bytes in selected:
+    for idx, (rel, local_path, _, folder_bytes) in enumerate(selected, 1):
+        if on_phase:
+            on_phase(f"Pushing ({idx}/{len(selected)}) {rel[:22]}")
         remote_dir = f"{push_root}/{rel}"
         adb.shell(f"mkdir -p {sh_quote(remote_dir)}", root=use_root, timeout=10)
         cmd = adb.base_cmd() + ["push"]

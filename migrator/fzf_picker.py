@@ -15,8 +15,28 @@ FZF_COLORS = (
 )
 
 
+KNOWN_FZF_PATHS = (
+    Path(r"C:\Program Files\fzf\bin\fzf.exe"),
+    Path(r"C:\Program Files (x86)\fzf\bin\fzf.exe"),
+    Path(r"C:\ProgramData\chocolatey\bin\fzf.exe"),
+)
+
+
 def find_fzf() -> Optional[str]:
-    return shutil.which("fzf")
+    found = shutil.which("fzf")
+    if found:
+        return found
+    # Check standard Windows install locations even if the current shell PATH wasn't refreshed yet
+    for p in KNOWN_FZF_PATHS:
+        if p.exists():
+            return str(p)
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        for rel in (r"Microsoft\WinGet\Links\fzf.exe", r"Programs\fzf\fzf.exe"):
+            cand = Path(local_app) / rel
+            if cand.exists():
+                return str(cand)
+    return None
 
 
 def list_candidate_local_dirs(roots: Sequence[Path], max_depth: int = 2) -> List[str]:
@@ -83,6 +103,8 @@ def fzf_pick_one(items: Sequence[str], prompt: str = "Select > ", header: str = 
     ]
     if header:
         cmd.append(f"--header={header}")
+    import sys
+    sys.stdout.flush()
     proc = subprocess.run(
         cmd,
         input="\n".join(items),

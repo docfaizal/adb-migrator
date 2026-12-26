@@ -22,11 +22,20 @@ KNOWN_FZF_PATHS = (
 )
 
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
 def find_fzf() -> Optional[str]:
+    # 1. Bundled portable tools/fzf.exe beside the script (zero PATH dependency)
+    for rel in (Path("tools/fzf.exe"), Path("tools/fzf")):
+        cand = REPO_ROOT / rel
+        if cand.exists():
+            return str(cand)
+    # 2. System PATH
     found = shutil.which("fzf")
     if found:
         return found
-    # Check standard Windows install locations even if the current shell PATH wasn't refreshed yet
+    # 3. Standard Windows install locations even if the current shell PATH wasn't refreshed yet
     for p in KNOWN_FZF_PATHS:
         if p.exists():
             return str(p)

@@ -4,10 +4,19 @@ A fast, zero-overhead **native C++ ADB** backup & restore TUI designed for **POC
 
 ---
 
-## 1. Launch
+## 1. Prerequisites & Launch
 
+If using the **portable release ZIP** (`adb-migrator-portable-win-x64.zip` from GitHub Releases), `adb.exe` (+ DLLs) and `fzf.exe` are already bundled under `tools/` — no `PATH` setup required.
+
+**On a fresh Windows PC, install only Python + `rich`:**
 ```powershell
-python c:\Users\Admin\Documents\Project\RD\adb-migrator\adb_migrator.py
+winget install --id Python.Python.3.12 --exact
+python -m pip install -r requirements.txt
+```
+
+**Then launch:**
+```powershell
+python adb_migrator.py
 # or double-click Run-ADB-Migrator.bat
 ```
 

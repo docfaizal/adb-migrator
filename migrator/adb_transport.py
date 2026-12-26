@@ -12,9 +12,21 @@ import socket
 import struct
 import subprocess
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
 from .naming import sh_quote
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def find_adb() -> Optional[str]:
+    """Prefers bundled tools/adb.exe or tools/platform-tools/adb.exe, then system PATH."""
+    for rel in (Path("tools/platform-tools/adb.exe"), Path("tools/adb.exe"), Path("tools/platform-tools/adb"), Path("tools/adb")):
+        cand = REPO_ROOT / rel
+        if cand.exists():
+            return str(cand)
+    return shutil.which("adb")
 
 ID_STDIN = 0
 ID_STDOUT = 1
@@ -89,9 +101,9 @@ class DeviceInfo:
 
 class AdbTransport:
     def __init__(self, serial: Optional[str] = None) -> None:
-        self.adb_bin = shutil.which("adb")
+        self.adb_bin = find_adb()
         if not self.adb_bin:
-            raise RuntimeError("adb not found in PATH. Install Android Platform Tools.")
+            raise RuntimeError("adb not found. Use the portable release zip (includes tools/platform-tools/adb.exe) or install Android Platform Tools.")
         self.serial = serial
         self.root_mode = "none"
 

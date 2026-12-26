@@ -1,0 +1,106 @@
+name: Portable Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to publish (leave blank to upload artifact only)
+        type: string
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    name: Build portable Windows x64 zip
+    runs-on: windows-2025
+    timeout-minutes: 15
+    env:
+      FZF_VERSION: '0.76.0'
+      ZIP_NAME: adb-migrator-portable-win-x64.zip
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Stage source files and download official adb + fzf
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = Join-Path $env:RUNNER_TEMP 'adb-migrator-portable'
+          $tools = Join-Path $stage 'tools'
+          $ptOut = Join-Path $tools 'platform-tools'
+          New-Item -ItemType Directory -Force $ptOut | Out-Null
+
+          # Copy app files
+          foreach ($item in @('adb_migrator.py', 'requirements.txt', 'Run-ADB-Migrator.bat', 'README.md', 'USAGE.md')) {
+              Copy-Item -LiteralPath $item -Destination $stage -Force
+          }
+          Copy-Item -LiteralPath 'migrator' -Destination $stage -Recurse -Force
+
+          # Fetch official Google Android Platform Tools (adb.exe + required DLLs)
+          $ptZip = Join-Path $env:RUNNER_TEMP 'platform-tools.zip'
+          $ptTmp = Join-Path $env:RUNNER_TEMP 'pt-extract'
+          Invoke-WebRequest -Uri 'https://dl.google.com/android/repository/platform-tools-latest-windows.zip' -OutFile $ptZip
+          Expand-Archive -LiteralPath $ptZip -DestinationPath $ptTmp -Force
+          foreach ($f in @('adb.exe', 'AdbWinApi.dll', 'AdbWinUsbApi.dll', 'libwinpthread-1.dll', 'NOTICE.txt')) {
+              $src = Join-Path "$ptTmp\platform-tools" $f
+              if (Test-Path -LiteralPath $src) {
+                  Copy-Item -LiteralPath $src -Destination $ptOut -Force
+              }
+          }
+
+          # Fetch official junegunn/fzf Windows x64 zip
+          $fzfZip = Join-Path $env:RUNNER_TEMP 'fzf.zip'
+          $fzfTmp = Join-Path $env:RUNNER_TEMP 'fzf-extract'
+          $fzfUrl = "https://github.com/junegunn/fzf/releases/download/v$env:FZF_VERSION/fzf-$env:FZF_VERSION-windows_amd64.zip"
+          Invoke-WebRequest -Uri $fzfUrl -OutFile $fzfZip
+          Expand-Archive -LiteralPath $fzfZip -DestinationPath $fzfTmp -Force
+          Copy-Item -LiteralPath (Join-Path $fzfTmp 'fzf.exe') -Destination $tools -Force
+
+          # Verify bundled executables run cleanly
+          & (Join-Path $ptOut 'adb.exe') version
+          & (Join-Path $tools 'fzf.exe') --version
+
+          # Package portable zip + SHA-256 checksum
+          $outDir = Join-Path $env:RUNNER_TEMP 'release-out'
+          New-Item -ItemType Directory -Force $outDir | Out-Null
+          $zipPath = Join-Path $outDir $env:ZIP_NAME
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -CompressionLevel Optimal
+          $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $env:ZIP_NAME" | Set-Content -Encoding ascii -LiteralPath (Join-Path $outDir 'SHA256SUMS.txt')
+          Get-Item $zipPath | Select-Object Name, Length
+          Get-Content (Join-Path $outDir 'SHA256SUMS.txt')
+
+      - name: Upload portable release artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: adb-migrator-portable-win-x64
+          path: ${{ runner.temp }}/release-out/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_INPUT: ${{ inputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = if ($env:TAG_INPUT) { $env:TAG_INPUT } else { $env:GITHUB_REF_NAME }
+          $outDir = Join-Path $env:RUNNER_TEMP 'release-out'
+          $zipPath = Join-Path $outDir $env:ZIP_NAME
+          $sumPath = Join-Path $outDir 'SHA256SUMS.txt'
+          $exists = gh release view $tag --repo $env:GITHUB_REPOSITORY 2>$null
+          if ($LASTEXITCODE -eq 0) {
+              gh release upload $tag $zipPath $sumPath --repo $env:GITHUB_REPOSITORY --clobber
+          } else {
+              gh release create $tag $zipPath $sumPath `
+                  --repo $env:GITHUB_REPOSITORY `
+                  --title "adb-migrator $tag (Portable Windows x64)" `
+                  --notes "Portable Windows x64 bundle containing adb-migrator, official Google Platform Tools (adb.exe + DLLs), and fzf v$env:FZF_VERSION. Only prerequisite on a fresh Windows PC: Python 3.12+ and ``python -m pip install -r requirements.txt``."
+          }

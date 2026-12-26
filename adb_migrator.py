@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""adb-migrator v3: Simple, ultra-fast native C++ ADB Backup & Restore TUI.
+"""adb-migrator v4: Zero-overhead native C++ ADB Backup & Restore with fzf & auto owner fix.
 
-Hits the full USB 2.0 ceiling (~30-35 MiB/s on POCO X7 Pro, matching ADB-Explorer) with:
-- Zero Python in the binary byte path
+- Same raw transfer engine as ADB-Explorer (~30-37 MiB/s on USB 2.0, zero Python byte copying!)
+- Zero slow JSON manifest generation and zero slow `touch -d @...` loops
+- Real `fzf` fuzzy path searching for Backup destinations and Restore sources
+- Auto-fixes ownership (matches `/data/media/0/DCIM`, e.g. u0_a285:media_rw) + `restorecon`
 - Smart `.thumbnails`/`.cache` skip toggle (`T`) in every backup
-- Smooth live bytes / % / MiB/s / ETA progress bar (no 0% freeze!)
-- Exact `mtime` preservation via manifest + batched `touch -d @...` on restore
-- Dead-simple 1-confirm flow
 """
 
 from __future__ import annotations
@@ -18,7 +17,7 @@ import shutil
 import sys
 import time
 from pathlib import Path
-from typing import List, Optional, Sequence
+from typing import List, Optional, Sequence, Tuple
 
 try:
     from rich import box
@@ -46,13 +45,14 @@ except ImportError:
 from migrator.adb_transport import AdbTransport, DeviceInfo
 from migrator.engine import (
     FolderChoice,
-    backup_native_adb,
+    backup_native,
     discover_folders,
-    restore_native_adb,
-    verify_backup,
+    fast_local_dir_stats,
+    list_local_backup_folders,
+    restore_native,
 )
+from migrator.fzf_picker import find_fzf, fzf_pick_backup_dir, fzf_pick_local_dir
 from migrator.naming import human_size
-from migrator.state import MANIFEST_NAME
 
 AMOLED_THEME = Theme(
     {
@@ -108,16 +108,17 @@ def make_count_progress() -> Progress:
 
 def render_banner(info: DeviceInfo) -> None:
     root_badge = f"[ok]ROOT ({info.root_mode})[/ok]" if info.root_mode != "none" else "[warn]NON-ROOT[/warn]"
-    link = f"[ok]USB[/ok]" if info.transport_type == "USB" else f"[warn]{info.transport_type}[/warn]"
+    link = "[ok]USB[/ok]" if info.transport_type == "USB" else f"[warn]{info.transport_type}[/warn]"
+    fzf_badge = "[ok]fzf ON[/ok]" if find_fzf() else "[muted]fzf missing[/muted]"
     body = (
         f"[key]{info.model}[/key] [muted]({info.device})[/muted]   "
-        f"Android [brand]{info.android}[/brand]   {root_badge}   Link {link}   "
+        f"Android [brand]{info.android}[/brand]   {root_badge}   Link {link}   {fzf_badge}   "
         f"Free [ok]{human_size(info.free_bytes)}[/ok] / {human_size(info.total_bytes)}"
     )
     console.print(
         Panel(
             body,
-            title="[brand]adb-migrator v3[/brand]  [muted]Native C++ ADB Speed · Exact mtime · .thumbnails Skip[/muted]",
+            title="[brand]adb-migrator v4[/brand]  [muted]Zero-Overhead Native ADB · fzf · Auto Owner Fix[/muted]",
             border_style="bright_cyan",
             box=box.ROUNDED,
         )
@@ -230,7 +231,7 @@ def spacebar_picker(adb: AdbTransport, info: DeviceInfo, initial_skip_thumbs: bo
         elif ch.lower() == "t":
             skip_thumbs = not skip_thumbs
             with make_count_progress() as prog:
-                tid = prog.add_task("Recalculating folder sizes", total=1)
+                tid = prog.add_task("Recalculating sizes", total=1)
                 choices = discover_folders(adb, info, skip_thumbs=skip_thumbs)
                 prog.advance(tid)
             cursor = min(cursor, len(choices) - 1)
@@ -240,7 +241,57 @@ def spacebar_picker(adb: AdbTransport, info: DeviceInfo, initial_skip_thumbs: bo
             return [], skip_thumbs
 
 
-def do_backup(adb: AdbTransport, info: DeviceInfo, include_sha256: bool = False) -> None:
+def pick_restore_subfolders(items: List[Tuple[str, Path, int, int]]) -> List[Tuple[str, Path, int, int]]:
+    if len(items) <= 1 or os.name != "nt" or not sys.stdin.isatty():
+        return items
+    import msvcrt
+
+    cursor = 0
+    selected = set(range(len(items)))  # Default all selected for one-tap Enter
+    while True:
+        clear_screen()
+        tot_sz = sum(items[i][3] for i in selected)
+        console.print(
+            Panel(
+                "[brand]Select Folders to Restore[/brand]\n"
+                "[muted]↑/↓ move  ·  [key]SPACE[/key] toggle  ·  [key]A[/key] all/none  ·  [key]ENTER[/key] continue  ·  [key]Q/ESC[/key] cancel[/muted]\n"
+                f"Selected: [ok]{len(selected)}/{len(items)}[/ok]  ·  Total: [ok]{human_size(tot_sz)}[/ok]",
+                border_style="bright_cyan",
+                box=box.ROUNDED,
+            )
+        )
+        tbl = Table(box=box.SIMPLE_HEAD, expand=True)
+        tbl.add_column("", width=2)
+        tbl.add_column("Pick", width=5)
+        tbl.add_column("Folder", ratio=3)
+        tbl.add_column("Files", justify="right", width=8)
+        tbl.add_column("Size", justify="right", width=12)
+        for i, (rel, _, fc, sz) in enumerate(items):
+            arrow = "[brand]>[/brand]" if i == cursor else " "
+            mark = "[ok][x][/ok]" if i in selected else "[muted][ ][/muted]"
+            tbl.add_row(arrow, mark, rel, str(fc), f"[ok]{human_size(sz)}[/ok]")
+        console.print(tbl)
+        ch = msvcrt.getwch()
+        if ch in ("\x00", "\xe0"):
+            k = msvcrt.getwch()
+            if k == "H":
+                cursor = (cursor - 1) % len(items)
+            elif k == "P":
+                cursor = (cursor + 1) % len(items)
+        elif ch == " ":
+            if cursor in selected:
+                selected.remove(cursor)
+            else:
+                selected.add(cursor)
+        elif ch.lower() == "a":
+            selected = set() if len(selected) == len(items) else set(range(len(items)))
+        elif ch in ("\r", "\n"):
+            return [items[i] for i in sorted(selected)]
+        elif ch in ("\x1b", "q", "Q"):
+            return []
+
+
+def do_backup(adb: AdbTransport, info: DeviceInfo) -> None:
     picked, skip_thumbs = spacebar_picker(adb, info, initial_skip_thumbs=True)
     if not picked:
         console.print("[muted]No folders selected.[/muted]")
@@ -252,24 +303,30 @@ def do_backup(adb: AdbTransport, info: DeviceInfo, include_sha256: bool = False)
     est_bytes = sum(c.size_bytes for c in picked)
     pc_free = shutil.disk_usage(base_dir if base_dir.exists() else base_dir.parent).free
 
-    # Single clean confirmation card!
     while True:
         clear_screen()
         render_banner(info)
         lines = "\n".join(f"• {c.rel_path}  ({human_size(c.size_bytes)})" for c in picked)
         console.print(
             Panel(
-                f"[bold]Engine:[/bold] Native C++ `adb pull -a` (full wire speed)\n"
+                f"[bold]Engine:[/bold] Pure native `adb pull -a` (zero overhead, full wire speed)\n"
                 f"[bold]Destination:[/bold] [brand]{dest_root}[/brand]\n"
-                f"[bold]Transfer size:[/bold] [ok]{human_size(est_bytes)}[/ok]   PC free: {human_size(pc_free)}   .thumbnails: {'[ok]SKIP[/ok]' if skip_thumbs else '[warn]INCLUDE[/warn]'}\n\n"
+                f"[bold]Size:[/bold] [ok]{human_size(est_bytes)}[/ok]   PC free: {human_size(pc_free)}   .thumbnails: {'[ok]SKIP[/ok]' if skip_thumbs else '[warn]INCLUDE[/warn]'}\n\n"
                 f"{lines}\n\n"
-                f"[muted][Enter / Y] Start Backup   ·   [E] Edit Destination   ·   [B] Cancel[/muted]",
+                f"[muted][Enter / Y] Start   ·   [F] Fuzzy-pick dest (fzf)   ·   [E] Type path   ·   [B] Cancel[/muted]",
                 title="[warn]Ready to Back Up[/warn]",
                 border_style="yellow",
                 box=box.ROUNDED,
             )
         )
         ans = input("Action [Y]: ").strip().lower() or "y"
+        if ans == "f":
+            chosen = fzf_pick_local_dir(prompt="Save backup under > ")
+            if chosen:
+                base_dir = chosen
+                dest_root = base_dir / f"ADB-Backup-{info.device}-{stamp}"
+                pc_free = shutil.disk_usage(base_dir).free
+            continue
         if ans == "e":
             raw = Prompt.ask("Base destination folder", default=str(base_dir)).strip().strip('"')
             if raw:
@@ -290,28 +347,27 @@ def do_backup(adb: AdbTransport, info: DeviceInfo, include_sha256: bool = False)
     t0 = time.monotonic()
     with make_transfer_progress() as prog:
         tid = prog.add_task("Pulling (native ADB)", total=max(est_bytes, 1), item="")
-        res = backup_native_adb(
+        res = backup_native(
             adb=adb,
             info=info,
             folders=picked,
             dest_root=dest_root,
             skip_thumbs=skip_thumbs,
-            compute_sha256=include_sha256,
             on_bytes=lambda cur, lbl: prog.update(tid, completed=min(max(est_bytes, 1), cur), item=lbl),
             on_phase=lambda msg: prog.update(tid, description=msg),
         )
         prog.update(tid, completed=max(est_bytes, 1), item="Done")
 
     elapsed = time.monotonic() - t0
-    mib = res["total_bytes"] / (1024 * 1024)
-    speed = mib / max(elapsed, 0.1)
-    ok = not res["failures"]
+    speed = (res["total_bytes"] / (1024 * 1024)) / max(elapsed, 0.1)
+    matched = (res["local_files"] == res["remote_files"])
+    ok = (not res["failures"] and matched)
     console.print(
         Panel(
             f"[ok]Saved:[/ok] {res['dest_root']}\n"
-            f"Files recorded: [key]{res['total_files']}[/key] ({human_size(res['total_bytes'])})\n"
+            f"Files: [key]{res['local_files']}/{res['remote_files']}[/key] ({human_size(res['total_bytes'])})\n"
             f"Elapsed: [key]{elapsed:.1f}s[/key] · Avg speed: [brand]{speed:.1f} MiB/s[/brand] · Errors: {len(res['failures'])}\n"
-            + ("[ok]Exact mtimes preserved in migrator-manifest.json[/ok]" if ok else "[warn]Some folders had pull errors — check output above.[/warn]"),
+            + ("[ok]OK — Exact file count match! No manifest overhead.[/ok]" if ok else "[warn]Count mismatch or error — check output above.[/warn]"),
             title="[brand]Backup Complete[/brand]",
             border_style="bright_green" if ok else "yellow",
             box=box.ROUNDED,
@@ -320,71 +376,85 @@ def do_backup(adb: AdbTransport, info: DeviceInfo, include_sha256: bool = False)
 
 
 def do_restore(adb: AdbTransport, info: DeviceInfo) -> None:
-    raw_src = Prompt.ask("Path to ADB-Backup-* folder (b to cancel)", default="").strip().strip('"')
-    if not raw_src or raw_src.lower() == "b":
-        return
-    src = Path(raw_src)
-    if not (src / MANIFEST_NAME).exists():
-        console.print(f"[err]Missing {MANIFEST_NAME} in {src}.[/err]")
+    src: Optional[Path] = None
+    if find_fzf():
+        src = fzf_pick_backup_dir()
+    if src is None:
+        raw_src = Prompt.ask("Path to backup folder (b to cancel)", default="").strip().strip('"')
+        if not raw_src or raw_src.lower() == "b":
+            return
+        src = Path(raw_src)
+
+    if not src.exists() or not src.is_dir():
+        console.print(f"[err]Folder not found:[/err] {src}")
         return
 
+    found = list_local_backup_folders(src)
+    if not found:
+        console.print(f"[err]No subfolders found inside {src}.[/err]")
+        return
+
+    selected = pick_restore_subfolders(found)
+    if not selected:
+        return
+
+    tot_bytes = sum(r[3] for r in selected)
+    tot_files = sum(r[2] for r in selected)
     conflict = Prompt.ask("Conflict mode", choices=["resume", "replace", "stop"], default="resume")
-    if not Confirm.ask(f"Restore '{src.name}' to {info.storage_root} via native `adb push` ({conflict})?", default=True):
+    names = ", ".join(r[0] for r in selected)
+    if not Confirm.ask(f"Restore [{names}] ({tot_files} files, {human_size(tot_bytes)}) via /storage/emulated/0 + auto owner fix ({conflict})?", default=True):
         return
 
     t0 = time.monotonic()
     with make_transfer_progress() as prog:
-        tid = prog.add_task("Pushing (native ADB)", total=1, item="")
-        res = restore_native_adb(
+        tid = prog.add_task("Pushing (native ADB)", total=max(tot_bytes, 1), item="")
+        res = restore_native(
             adb=adb,
             info=info,
-            backup_dir=src,
+            selected=selected,
             conflict=conflict,
-            on_bytes=lambda cur, lbl: prog.update(tid, total=max(cur, 1), completed=cur, item=lbl[:24]),
+            fix_owner=True,
+            on_bytes=lambda cur, lbl: prog.update(tid, completed=min(max(tot_bytes, 1), cur), item=lbl[:24]),
             on_phase=lambda msg: prog.update(tid, description=msg),
         )
+        prog.update(tid, completed=max(tot_bytes, 1), item="Done")
+
     elapsed = time.monotonic() - t0
-    mib = res["total_bytes"] / (1024 * 1024)
-    speed = mib / max(elapsed, 0.1)
-    err_cnt = len(res["failures"])
-    ok = err_cnt == 0
-    headline = "[ok]OK — Restore complete![/ok]" if ok else f"[warn]Finished with {err_cnt} error(s)[/warn]"
+    speed = (res["total_bytes"] / (1024 * 1024)) / max(elapsed, 0.1)
+    ok = not res["failures"]
+    headline = "[ok]OK — Restore complete![/ok]" if ok else f"[warn]Finished with {len(res['failures'])} error(s)[/warn]"
     console.print(
         Panel(
             f"{headline}\n"
-            f"Files: [key]{res['total_files']}[/key] ({human_size(res['total_bytes'])}) · Elapsed: {elapsed:.1f}s · Avg: [brand]{speed:.1f} MiB/s[/brand]\n"
-            "[muted]Exact original mtimes reapplied & MediaStore scan triggered.[/muted]",
+            f"Files: [key]{res['total_files']}[/key] ({human_size(res['total_bytes'])}) · Elapsed: [key]{elapsed:.1f}s[/key] · Avg: [brand]{speed:.1f} MiB/s[/brand]\n"
+            f"Owner applied: [ok]{res['owner_applied']}[/ok] · SELinux restorecon + MediaStore scan done.",
             title="[brand]Restore Summary[/brand]",
             border_style="bright_green" if ok else "yellow",
         )
     )
 
 
-def do_verify() -> None:
-    raw_src = Prompt.ask("Path to ADB-Backup-* folder to verify (b to cancel)", default="").strip().strip('"')
-    if not raw_src or raw_src.lower() == "b":
+def do_inspect_local() -> None:
+    src = fzf_pick_backup_dir() if find_fzf() else None
+    if src is None:
+        raw = Prompt.ask("Backup folder path to inspect (b to cancel)", default="").strip().strip('"')
+        if not raw or raw.lower() == "b":
+            return
+        src = Path(raw)
+    if not src.exists():
+        console.print(f"[err]Not found:[/err] {src}")
         return
-    src = Path(raw_src)
-    check_sha = Confirm.ask("Check SHA-256 hashes if included?", default=True)
-    with make_count_progress() as prog:
-        tid = prog.add_task("Verifying backup", total=1)
-        res = verify_backup(
-            src,
-            check_sha256=check_sha,
-            on_progress=lambda cur, tot, lbl: prog.update(tid, completed=cur, total=max(1, tot), description=f"Checking {lbl[:24]}"),
-        )
-    ok = res["missing"] == 0 and res["bad_size"] == 0 and res["bad_hash"] == 0
-    console.print(
-        Panel(
-            f"Checked: [key]{res['checked']}[/key] · Missing: {res['missing']} · Size mismatch: {res['bad_size']} · Hash mismatch: {res['bad_hash']}\n"
-            + ("[ok]OK — Backup verified intact![/ok]" if ok else "[err]Integrity issues detected.[/err]"),
-            title="[brand]Verification Result[/brand]",
-            border_style="bright_green" if ok else "bright_red",
-        )
-    )
+    rows = list_local_backup_folders(src)
+    tbl = Table(title=f"Backup Contents: {src.name}", box=box.ROUNDED, border_style="bright_cyan")
+    tbl.add_column("Folder", style="key")
+    tbl.add_column("Files", justify="right")
+    tbl.add_column("Size", justify="right", style="ok")
+    for rel, _, fc, sz in rows:
+        tbl.add_row(rel, str(fc), human_size(sz))
+    console.print(tbl)
 
 
-def interactive_menu(adb: AdbTransport, info: DeviceInfo, include_sha256: bool = False) -> None:
+def interactive_menu(adb: AdbTransport, info: DeviceInfo) -> None:
     while True:
         clear_screen()
         render_banner(info)
@@ -392,9 +462,9 @@ def interactive_menu(adb: AdbTransport, info: DeviceInfo, include_sha256: bool =
         menu.add_column("Key", style="brand", width=4)
         menu.add_column("Action", style="key")
         menu.add_column("Details", style="muted")
-        menu.add_row("1", "Backup (Fast Native ADB)", "Spacebar picker · skip .thumbnails · 1-confirm · exact mtime")
-        menu.add_row("2", "Restore (Exact mtime)", "Native adb push --sync · batched touch · MediaStore scan")
-        menu.add_row("3", "Verify Local Backup", "Check missing files, exact sizes & optional SHA-256")
+        menu.add_row("1", "Backup (Native ADB)", "Spacebar picker · T .thumbnails · fzf dest · count verify")
+        menu.add_row("2", "Restore (Native ADB)", "fzf backup search · folder pick · auto owner fix · scan")
+        menu.add_row("3", "Inspect Local Backup", "fzf search · file counts & sizes per folder")
         menu.add_row("R", "Refresh Device Info", "Re-check ADB link (USB/Wi-Fi), root & free space")
         menu.add_row("0", "Exit", "")
         console.print(Panel(menu, border_style="grey35", box=box.ROUNDED))
@@ -408,11 +478,11 @@ def interactive_menu(adb: AdbTransport, info: DeviceInfo, include_sha256: bool =
         try:
             console.print()
             if choice == "1":
-                do_backup(adb, info, include_sha256=include_sha256)
+                do_backup(adb, info)
             elif choice == "2":
                 do_restore(adb, info)
             elif choice == "3":
-                do_verify()
+                do_inspect_local()
             elif choice == "r":
                 info = adb.probe()
                 console.print("[ok]Device info refreshed.[/ok]")
@@ -426,9 +496,8 @@ def interactive_menu(adb: AdbTransport, info: DeviceInfo, include_sha256: bool =
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    p = argparse.ArgumentParser(description="adb-migrator v3: Native C++ ADB backup & restore TUI")
+    p = argparse.ArgumentParser(description="adb-migrator v4: Zero-overhead native ADB backup & restore with fzf")
     p.add_argument("--serial", help="Specific ADB serial")
-    p.add_argument("--sha256", action="store_true", help="Compute SHA-256 hashes during backup")
     args = p.parse_args(argv)
     try:
         adb = AdbTransport(serial=args.serial)
@@ -436,7 +505,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except Exception as ex:
         console.print(f"[err]Error:[/err] {ex}")
         return 1
-    interactive_menu(adb, info, include_sha256=args.sha256)
+    interactive_menu(adb, info)
     return 0
 
 

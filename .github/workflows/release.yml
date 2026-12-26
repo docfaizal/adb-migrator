@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   package:
-    name: Build portable Windows x64 zip
+    name: Build zero-setup portable Windows x64 zip
     runs-on: windows-2025
     timeout-minutes: 15
     env:
@@ -26,7 +26,30 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Stage source files and download official adb + fzf
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.12.10'
+
+      - name: Build standalone adb-migrator.exe with PyInstaller
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pyinstaller
+          python -m PyInstaller `
+              --onefile `
+              --console `
+              --clean `
+              --noconfirm `
+              --name adb-migrator `
+              --collect-data rich `
+              --distpath "$env:RUNNER_TEMP\dist" `
+              --workpath "$env:RUNNER_TEMP\build" `
+              --specpath "$env:RUNNER_TEMP\spec" `
+              adb_migrator.py
+          & "$env:RUNNER_TEMP\dist\adb-migrator.exe" --help
+
+      - name: Stage EXE, docs, and download official adb + fzf
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -35,11 +58,11 @@ jobs:
           $ptOut = Join-Path $tools 'platform-tools'
           New-Item -ItemType Directory -Force $ptOut | Out-Null
 
-          # Copy app files
-          foreach ($item in @('adb_migrator.py', 'requirements.txt', 'Run-ADB-Migrator.bat', 'README.md', 'USAGE.md')) {
+          # Copy standalone EXE and guides (no Python required on target PC!)
+          Copy-Item -LiteralPath "$env:RUNNER_TEMP\dist\adb-migrator.exe" -Destination $stage -Force
+          foreach ($item in @('README.md', 'USAGE.md')) {
               Copy-Item -LiteralPath $item -Destination $stage -Force
           }
-          Copy-Item -LiteralPath 'migrator' -Destination $stage -Recurse -Force
 
           # Fetch official Google Android Platform Tools (adb.exe + required DLLs)
           $ptZip = Join-Path $env:RUNNER_TEMP 'platform-tools.zip'
@@ -61,7 +84,8 @@ jobs:
           Expand-Archive -LiteralPath $fzfZip -DestinationPath $fzfTmp -Force
           Copy-Item -LiteralPath (Join-Path $fzfTmp 'fzf.exe') -Destination $tools -Force
 
-          # Verify bundled executables run cleanly
+          # Smoke-check all 3 bundled executables
+          & (Join-Path $stage 'adb-migrator.exe') --help | Out-Null
           & (Join-Path $ptOut 'adb.exe') version
           & (Join-Path $tools 'fzf.exe') --version
 
@@ -101,6 +125,6 @@ jobs:
           } else {
               gh release create $tag $zipPath $sumPath `
                   --repo $env:GITHUB_REPOSITORY `
-                  --title "adb-migrator $tag (Portable Windows x64)" `
-                  --notes "Portable Windows x64 bundle containing adb-migrator, official Google Platform Tools (adb.exe + DLLs), and fzf v$env:FZF_VERSION. Only prerequisite on a fresh Windows PC: Python 3.12+ and ``python -m pip install -r requirements.txt``."
+                  --title "adb-migrator $tag (Zero-Setup Portable Windows x64)" `
+                  --notes "100% standalone portable Windows x64 bundle — zero setup required (no Python, no PATH, no winget). Includes bundled adb-migrator.exe (Python + rich packed via PyInstaller), official Google Platform Tools (adb.exe + DLLs), and fzf v$env:FZF_VERSION. Extract and double-click adb-migrator.exe."
           }

@@ -4,21 +4,11 @@ A fast, zero-overhead **native C++ ADB** backup & restore TUI designed for **POC
 
 ---
 
-## 1. Prerequisites & Launch
+## 1. Launch (Zero Setup)
 
-If using the **portable release ZIP** (`adb-migrator-portable-win-x64.zip` from GitHub Releases), `adb.exe` (+ DLLs) and `fzf.exe` are already bundled under `tools/` — no `PATH` setup required.
+Extract **`adb-migrator-portable-win-x64.zip`** from [Releases](https://github.com/docfaizal/adb-migrator/releases) and **double-click `adb-migrator.exe`** — no Python, no `pip`, no `PATH`, and no `winget` needed! (`adb.exe`, DLLs, and `fzf.exe` are all bundled right beside the EXE.)
 
-**On a fresh Windows PC, install only Python + `rich`:**
-```powershell
-winget install --id Python.Python.3.12 --exact
-python -m pip install -r requirements.txt
-```
-
-**Then launch:**
-```powershell
-python adb_migrator.py
-# or double-click Run-ADB-Migrator.bat
-```
+*(If running from source instead: `python -m pip install -r requirements.txt` then `python adb_migrator.py`.)*
 
 Check the **top status banner** first:
 - **`Link USB`** — always prefer USB over Wi-Fi for multi-GB backups (~34–37 MiB/s on POCO X7 Pro USB 2.0).

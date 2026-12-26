@@ -2,28 +2,21 @@
 
 Zero-overhead, blazing-fast **native C++ ADB Backup & Restore TUI** — matches **ADB-Explorer** transfer speeds (~30–37 MiB/s on USB 2.0) with **`fzf` fuzzy path picking**, **smart `.thumbnails` skipping**, and **automatic owner (`u0_a285:media_rw`) + SELinux fixing** on restore!
 
-## Quick Start (Portable ZIP — Recommended)
+## Quick Start (Zero-Setup Portable ZIP — Recommended)
 
-Download **`adb-migrator-portable-win-x64.zip`** from **[Releases](https://github.com/docfaizal/adb-migrator/releases)** — it already bundles official `adb.exe` (+ required DLLs) and `fzf.exe` under `tools/` (zero `PATH` setup needed!).
+Download **`adb-migrator-portable-win-x64.zip`** from **[Releases](https://github.com/docfaizal/adb-migrator/releases)**, extract it anywhere, and **double-click `adb-migrator.exe`**.
 
-### Prerequisites on a Fresh Windows PC (Python only)
-```powershell
-# 1. Install Python 3.12 (if not installed)
-winget install --id Python.Python.3.12 --exact
-
-# 2. Install the single Python dependency (inside the extracted folder)
-python -m pip install -r requirements.txt
-
-# 3. Launch (double-click Run-ADB-Migrator.bat or run:)
-python adb_migrator.py
-```
+**Zero prerequisites required** — no Python install, no `pip`, no `PATH`, no `winget`. The zip bundles:
+- `adb-migrator.exe` (Python + `rich` packed via PyInstaller in GitHub Actions)
+- `tools/platform-tools/adb.exe` (+ required DLLs)
+- `tools/fzf.exe`
 
 See **[USAGE.md](USAGE.md)** for the full hotkey cheat sheet and step-by-step pre-flash / post-flash workflow.
 
-### From Source (if you already have adb & fzf)
+### From Source (optional for development)
 ```powershell
 python -m pip install -r requirements.txt
-winget install --id junegunn.fzf --exact    # optional, enables fuzzy search
+winget install --id junegunn.fzf --exact
 python adb_migrator.py
 ```
 

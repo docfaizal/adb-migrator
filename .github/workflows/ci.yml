@@ -20,9 +20,9 @@ jobs:
           persist-credentials: false
       - name: Check LF line endings
         run: |
-          ! grep -rn $'\r' adb_migrator.py tests/test_adb_migrator.py README.md
+          ! grep -rn $'\r' adb_migrator.py migrator/*.py tests/test_adb_migrator.py README.md
       - name: Run Python syntax and unit tests
         run: |
           python3 -m pip install --quiet -r requirements.txt
-          python3 -m py_compile adb_migrator.py tests/test_adb_migrator.py
+          python3 -m py_compile adb_migrator.py migrator/*.py tests/test_adb_migrator.py
           python3 -m unittest discover -s tests -v

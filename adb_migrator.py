@@ -298,28 +298,37 @@ def do_backup(adb: AdbTransport, info: DeviceInfo) -> None:
         return
 
     base_dir = Path("D:/Android") if Path("D:/").exists() else (Path.home() / "Documents" / "ADB-Backups")
-    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-    dest_root = base_dir / f"ADB-Backup-{info.device}-{stamp}"
     est_bytes = sum(c.size_bytes for c in picked)
     pc_free = shutil.disk_usage(base_dir if base_dir.exists() else base_dir.parent).free
+    dest_root = base_dir  # Save directly as D:\Android\Telegram, D:\Android\Music, etc.!
 
     while True:
         clear_screen()
         render_banner(info)
-        lines = "\n".join(f"• {c.rel_path}  ({human_size(c.size_bytes)})" for c in picked)
+        existing = [c.rel_path for c in picked if (dest_root / Path(c.rel_path)).exists()]
+        lines = "\n".join(
+            f"• {dest_root / Path(c.rel_path)}  ({human_size(c.size_bytes)})"
+            + ("  [warn](exists — will merge/update)[/warn]" if c.rel_path in existing else "")
+            for c in picked
+        )
         console.print(
             Panel(
-                f"[bold]Engine:[/bold] Pure native `adb pull -a` (zero overhead, full wire speed)\n"
-                f"[bold]Destination:[/bold] [brand]{dest_root}[/brand]\n"
+                f"[bold]Engine:[/bold] Pure native `adb pull -a` (direct folder names, zero overhead)\n"
+                f"[bold]Save under:[/bold] [brand]{dest_root}[/brand]\n"
                 f"[bold]Size:[/bold] [ok]{human_size(est_bytes)}[/ok]   PC free: {human_size(pc_free)}   .thumbnails: {'[ok]SKIP[/ok]' if skip_thumbs else '[warn]INCLUDE[/warn]'}\n\n"
                 f"{lines}\n\n"
-                f"[muted][Enter / Y] Start   ·   [F] Fuzzy-pick dest (fzf)   ·   [E] Type path   ·   [B] Cancel[/muted]",
+                f"[muted][Enter / Y] Start   ·   [F] Fuzzy-pick dest (fzf)   ·   [D] Use dated subfolder   ·   [E] Type path   ·   [B] Cancel[/muted]",
                 title="[warn]Ready to Back Up[/warn]",
                 border_style="yellow",
                 box=box.ROUNDED,
             )
         )
         ans = input("Action [Y]: ").strip().lower() or "y"
+        if ans == "d":
+            stamp = dt.datetime.now().strftime("%Y-%m-%d_%H-%M")
+            label = picked[0].rel_path.replace("/", "_") if len(picked) == 1 else f"{len(picked)}-folders"
+            dest_root = base_dir / f"{label}_{stamp}"
+            continue
         if ans == "f":
             if not find_fzf():
                 console.print("[warn]fzf not found. Install with: winget install --id junegunn.fzf --exact[/warn]")
@@ -328,7 +337,7 @@ def do_backup(adb: AdbTransport, info: DeviceInfo) -> None:
             chosen = fzf_pick_local_dir(prompt="Save backup under > ")
             if chosen:
                 base_dir = chosen
-                dest_root = base_dir / f"ADB-Backup-{info.device}-{stamp}"
+                dest_root = base_dir
                 pc_free = shutil.disk_usage(base_dir).free
             continue
         if ans == "e":
@@ -336,7 +345,7 @@ def do_backup(adb: AdbTransport, info: DeviceInfo) -> None:
             if raw:
                 base_dir = Path(raw)
                 base_dir.mkdir(parents=True, exist_ok=True)
-                dest_root = base_dir / f"ADB-Backup-{info.device}-{stamp}"
+                dest_root = base_dir
                 pc_free = shutil.disk_usage(base_dir).free
             continue
         if ans in ("b", "n", "q"):

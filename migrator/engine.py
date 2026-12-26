@@ -219,10 +219,14 @@ def backup_native(
         label = remote.rsplit("/", 1)[-1][:26]
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
 
+        # Track only the folders selected in this run (so sibling backups in D:\Android aren't double-counted!)
+        tracked_roots = [dest_root / Path(fc.rel_path) for fc in folders]
+
         def monitor() -> None:
             while not stop_evt.is_set():
                 if on_bytes:
-                    on_bytes(fast_local_dir_bytes(dest_root), label)
+                    cur = sum(fast_local_dir_bytes(p) for p in tracked_roots)
+                    on_bytes(cur, label)
                 stop_evt.wait(0.75)
 
         th = threading.Thread(target=monitor, daemon=True)
@@ -238,7 +242,7 @@ def backup_native(
             stop_evt.set()
             th.join(timeout=2)
         if on_bytes:
-            on_bytes(fast_local_dir_bytes(dest_root), label)
+            on_bytes(sum(fast_local_dir_bytes(p) for p in tracked_roots), label)
         if proc.returncode != 0:
             failures.append((rel, (err or out).strip()[:200]))
 
@@ -247,12 +251,13 @@ def backup_native(
         on_phase("Verifying file counts")
     local_files = 0
     remote_files = 0
+    total_bytes = 0
     for fc in folders:
-        lf, _ = fast_local_dir_stats(dest_root / Path(fc.rel_path))
+        lf, lb = fast_local_dir_stats(dest_root / Path(fc.rel_path))
         rf = _count_remote_files(adb, f"{root}/{fc.rel_path}", use_root, skip_thumbs)
         local_files += lf
+        total_bytes += lb
         remote_files += rf
-    _, total_bytes = fast_local_dir_stats(dest_root)
 
     return {
         "dest_root": str(dest_root),

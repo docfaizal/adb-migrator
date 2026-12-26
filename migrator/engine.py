@@ -112,20 +112,48 @@ def _estimate_dir_bytes(adb: AdbTransport, full_path: str, use_root: bool, skip_
 
 
 def discover_folders(adb: AdbTransport, info: DeviceInfo, skip_thumbs: bool = True) -> List[FolderChoice]:
+    """Discovers top-level folders AND files (including hidden dotfiles/dotfolders) + Android/media/*."""
     use_root = adb.root_mode != "none"
     root = info.storage_root
     choices: List[FolderChoice] = []
 
     _, raw_top, _ = adb.shell(
-        f"for d in {root}/*; do [ -d \"$d\" ] || continue; echo \"${{d#{root}/}}\"; done",
+        f"for p in {root}/* {root}/.*; do "
+        f"[ -e \"$p\" ] || continue; "
+        f"name=$(basename \"$p\"); "
+        f"[ \"$name\" = '.' ] || [ \"$name\" = '..' ] && continue; "
+        f"if [ -d \"$p\" ]; then printf 'd|%s\\n' \"$name\"; "
+        f"elif [ -f \"$p\" ]; then sz=$(stat -c '%s' \"$p\" 2>/dev/null); printf 'f|%s|%s\\n' \"$name\" \"${{sz:-0}}\"; fi; "
+        f"done",
         root=use_root,
-        timeout=20,
+        timeout=25,
     )
-    rel_top = [l.strip() for l in raw_top.splitlines() if l.strip() and not l.strip().startswith(".") and l.strip() != "Android"]
-    for rel in rel_top:
+    for line in raw_top.splitlines():
+        parts = line.split("|")
+        if len(parts) < 2:
+            continue
+        kind = parts[0].strip()
+        rel = parts[1].strip()
+        if not rel or rel == "Android":
+            continue
+        is_hidden = rel.startswith(".")
+        if kind == "f":
+            sz = int(parts[2]) if len(parts) >= 3 and parts[2].isdigit() else 0
+            tag = "hidden-file" if is_hidden else "file"
+            choices.append(FolderChoice(rel, sz, sz, False, tag))
+            continue
+        if skip_thumbs and rel.lower() in SKIP_DIR_NAMES:
+            continue
         vis_b, raw_b, has_ex = _estimate_dir_bytes(adb, f"{root}/{rel}", use_root, skip_thumbs)
         low = rel.lower()
-        tag = "backup!" if any(k in low for k in BACKUP_HINT_NAMES) else ("media" if low in MEDIA_FOLDER_NAMES else "")
+        if any(k in low for k in BACKUP_HINT_NAMES):
+            tag = "backup!"
+        elif is_hidden:
+            tag = "hidden"
+        elif low in MEDIA_FOLDER_NAMES:
+            tag = "media"
+        else:
+            tag = ""
         choices.append(FolderChoice(rel, vis_b, raw_b, has_ex, tag))
 
     _, raw_am, _ = adb.shell(
@@ -150,7 +178,11 @@ def plan_pull_targets(adb: AdbTransport, root: str, folder: FolderChoice, skip_t
     use_root = adb.root_mode != "none"
     full = f"{root}/{folder.rel_path}"
     _, out, _ = adb.shell(
-        f"for p in {sh_quote(full)}/*; do [ -e \"$p\" ] || continue; printf '%s\\n' \"$p\"; done",
+        f"for p in {sh_quote(full)}/* {sh_quote(full)}/.*; do "
+        f"[ -e \"$p\" ] || continue; "
+        f"bn=$(basename \"$p\"); "
+        f"[ \"$bn\" = '.' ] || [ \"$bn\" = '..' ] && continue; "
+        f"printf '%s\\n' \"$p\"; done",
         root=use_root,
         timeout=20,
     )
@@ -178,8 +210,9 @@ def plan_pull_targets(adb: AdbTransport, root: str, folder: FolderChoice, skip_t
 
 def _count_remote_files(adb: AdbTransport, full_path: str, use_root: bool, skip_thumbs: bool) -> int:
     prune = f"\\( {SKIP_DIR_EXPR} \\) -prune -o " if skip_thumbs else ""
+    q = sh_quote(full_path)
     _, out, _ = adb.shell(
-        f"if [ -d {sh_quote(full_path)} ]; then find {sh_quote(full_path)} {prune}-type f -print 2>/dev/null | wc -l; fi",
+        f"if [ -f {q} ]; then echo 1; elif [ -d {q} ]; then find {q} {prune}-type f -print 2>/dev/null | wc -l; fi",
         root=use_root,
         timeout=45,
     )
@@ -269,12 +302,18 @@ def backup_native(
 
 
 def list_local_backup_folders(backup_root: Path) -> List[Tuple[str, Path, int, int]]:
-    """Lists top-level folders inside a backup directory (handles both direct and legacy `files/` layout)."""
+    """Lists top-level folders AND files (including hidden dotfiles/dotfolders) inside a backup directory."""
     base = backup_root / "files" if (backup_root / "files").is_dir() else backup_root
     out: List[Tuple[str, Path, int, int]] = []
     try:
         with os.scandir(base) as it:
             for entry in it:
+                if entry.is_file(follow_symlinks=False):
+                    try:
+                        out.append((entry.name, Path(entry.path), 1, entry.stat(follow_symlinks=False).st_size))
+                    except OSError:
+                        pass
+                    continue
                 if not entry.is_dir(follow_symlinks=False):
                     continue
                 if entry.name == "Android":
@@ -326,12 +365,21 @@ def restore_native(
     for idx, (rel, local_path, _, folder_bytes) in enumerate(selected, 1):
         if on_phase:
             on_phase(f"Pushing ({idx}/{len(selected)}) {rel[:22]}")
-        remote_dir = f"{push_root}/{rel}"
-        adb.shell(f"mkdir -p {sh_quote(remote_dir)}", root=use_root, timeout=10)
-        cmd = adb.base_cmd() + ["push"]
-        if conflict == "resume":
-            cmd.append("--sync")
-        cmd += [f"{local_path}/.", remote_dir]
+        is_single_file = local_path.is_file()
+        remote_target = f"{push_root}/{rel}"
+        if is_single_file:
+            parent_dir = remote_target.rsplit("/", 1)[0]
+            adb.shell(f"mkdir -p {sh_quote(parent_dir)}", root=use_root, timeout=10)
+            cmd = adb.base_cmd() + ["push"]
+            if conflict == "resume":
+                cmd.append("--sync")
+            cmd += [str(local_path), remote_target]
+        else:
+            adb.shell(f"mkdir -p {sh_quote(remote_target)}", root=use_root, timeout=10)
+            cmd = adb.base_cmd() + ["push"]
+            if conflict == "resume":
+                cmd.append("--sync")
+            cmd += [f"{local_path}/.", remote_target]
 
         stop_evt = threading.Event()
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
@@ -339,7 +387,7 @@ def restore_native(
         def monitor() -> None:
             while not stop_evt.is_set():
                 try:
-                    _, out, _ = adb.shell(f"du -sk {sh_quote('/data/media/0/' + rel if use_root else remote_dir)} 2>/dev/null | cut -f1", root=use_root, timeout=10)
+                    _, out, _ = adb.shell(f"du -sk {sh_quote('/data/media/0/' + rel if use_root else remote_target)} 2>/dev/null | cut -f1", root=use_root, timeout=10)
                     kb = out.strip().splitlines()[-1].strip() if out.strip() else ""
                     if kb.isdigit() and on_bytes:
                         on_bytes(done_offset + min(folder_bytes, int(kb) * 1024), rel)
